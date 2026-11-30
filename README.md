@@ -19,6 +19,7 @@ only encodes the small area you select.
 - Area selection on a frozen screen, across multiple monitors, each captured at its own scale
 - Window capture: the window under the pointer is highlighted, click to select it
 - Resize the selection after picking it: drag its edges or corners; annotations stay in place
+- GIF recording: pick an area, switch to **GIF** in the toolbar (or press G), adjust it on the live screen, record, and get a GIF in `~/Pictures/Screenshots`, also copied to the clipboard as a file (needs `ffmpeg`)
 - Tools: **Line, Arrow, Rect, Area** (filled highlight), **Blur** (mosaic), **Pen, Text**
 - Icon toolbar with tooltips, a 12-colour palette popup (red by default), three sizes, undo
 - Copy to clipboard (PNG), or save to `~/Pictures/Screenshots`, with a notification
@@ -30,6 +31,9 @@ only encodes the small area you select.
 | Super+Shift+A | Start a capture (configurable) |
 | Click (no drag) | Select the highlighted window |
 | Drag an edge or corner | Resize the selection |
+| G (area picked) | Switch between Screenshot and GIF |
+| Enter (GIF mode) | Start recording |
+| ■ in the top bar, or Super+Shift+A (recording) | Stop recording and save the GIF |
 | Enter / Ctrl+C | Copy and close |
 | Ctrl+S | Save and copy |
 | Ctrl+Z | Undo |
@@ -54,12 +58,15 @@ The first time, log out and back in once: on Wayland the shell only discovers ne
 `make install` already adds it to your enabled extensions. After that, running `make install` again
 upgrades it in place, with no re-login.
 
+GIF recording needs ffmpeg (`sudo apt install ffmpeg`); without it the GIF switch is greyed out.
+
 `make pack` builds an installable zip with `gnome-extensions pack`.
 
 ## Limitations
 
 - Tested only on GNOME 50.1. It uses internal Shell APIs, so expect small fixes after major GNOME releases.
-- No moving or resizing the selection after you drag it, and no magnifier yet.
+- No moving the selection after you drag it, and no magnifier yet.
+- GIFs: 15 fps, at most 30 s (it stops by itself), the longest edge scaled down to 960 px, no annotations. The stop shortcut does not work while the Activities overview is open.
 - Window capture takes what is visible in the window's frame, so anything on top of it is included, and it is off while the Activities overview is open.
 - Over remote desktops such as NoMachine, the image clipboard may not sync to the client. Paste on the machine itself to check.
 - Extensions run inside the shell with full access to the session. Read the code before you install it, it's one file.

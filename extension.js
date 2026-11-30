@@ -9,6 +9,8 @@ import St from 'gi://St';
 
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import * as MessageTray from 'resource:///org/gnome/shell/ui/messageTray.js';
+import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 
 const COLORS = [
     '#e53935', '#fb8c00', '#fdd835', '#43a047', '#00acc1', '#1e88e5',
@@ -29,6 +31,11 @@ const BTN_ACTIVE = `${BTN_STYLE} background-color: #3584e4;`;
 const TXT_STYLE = 'color: white; padding: 4px 9px; border-radius: 6px; font-weight: bold;';
 const TXT_ACTIVE = `${TXT_STYLE} background-color: #3584e4;`;
 const ICON_SIZE = 20;
+
+const GIF_FPS = 15;
+const GIF_MAX = 960; // longest GIF edge in px; larger recordings are scaled down
+const GIF_LIMIT = 30; // seconds before a recording stops by itself
+const SCREENCAST = ['org.gnome.Shell.Screencast', '/org/gnome/Shell/Screencast', 'org.gnome.Shell.Screencast'];
 
 const circleStyle = (css, ring) =>
     `background-color: ${css}; width: 18px; height: 18px; border-radius: 11px; border: 2px solid ${ring}; margin: 2px; padding: 0;`;
@@ -110,10 +117,16 @@ function makeIcon(id) {
 
 const themeIcon = name => new St.Icon({icon_name: name, icon_size: 16, style: 'color: white;'});
 
+// '<Super><Shift>a' -> 'Super+Shift+A'
+const prettyAccel = accel => (accel ?? '').replace(/<(\w+)>/g, '$1+').replace(/\+(\w)$/, (m, k) => `+${k.toUpperCase()}`);
+
 class Editor {
-    constructor() {
+    // `record(rect)` is called with the selection when the user starts a GIF recording.
+    constructor(settings, record) {
         this._root = null;
         this._active = false;
+        this._settings = settings;
+        this._record = record;
     }
 
     get active() {
@@ -175,12 +188,13 @@ class Editor {
             reactive: true, can_focus: true, x: 0, y: 0, width: W, height: H,
             layout_manager: new Clutter.FixedLayout(),
         });
-        for (const v of this._views) {
+        this._shots = this._views.map(v => {
             const shot = new St.Widget({x: v.x, y: v.y, width: v.w, height: v.h});
             shot.set_content_gravity(Clutter.ContentGravity.RESIZE_FILL);
             shot.set_content(v.content);
             this._root.add_child(shot);
-        }
+            return shot;
+        });
 
         this._dim = [];
         for (let i = 0; i < 4; i++) {
@@ -206,6 +220,8 @@ class Editor {
         this._color = 0;
         this._width = 1;
         this._hover = this._winAt(...global.get_pointer());
+        this._mode = 'shot';
+        this._canGif = !!GLib.find_program_in_path('ffmpeg');
         this._layoutDim();
 
         this._root.connect('button-press-event', (a, ev) => this._guard(() => this._press(ev)));
@@ -296,7 +312,7 @@ class Editor {
     _overUI(ev) {
         const [x, y] = ev.get_coords();
         return [this._toolbar, this._palette].some(w => {
-            if (!w)
+            if (!w?.visible)
                 return false;
             const [wx, wy] = w.get_transformed_position();
             const [ww, wh] = w.get_transformed_size();
@@ -332,7 +348,7 @@ class Editor {
             this._dragging = true;
             return Clutter.EVENT_STOP;
         }
-        if (!this._inSel(x, y))
+        if (this._phase === 'armed' || !this._inSel(x, y))
             return Clutter.EVENT_STOP;
         const lx = x - this._sel.x, ly = y - this._sel.y;
         const rgb = hexRgb(COLORS[this._color]);
@@ -354,7 +370,7 @@ class Editor {
                 this._layoutDim();
             }
         }
-        if (this._phase === 'edit' && !this._dragging) {
+        if ((this._phase === 'edit' || this._phase === 'armed') && !this._dragging) {
             const edges = this._edgesAt(...ev.get_coords());
             this._setCursor(edges ? Clutter.CursorType[`${edges.toUpperCase()}_RESIZE`] : Clutter.CursorType.DEFAULT);
         }
@@ -381,7 +397,7 @@ class Editor {
                 y1 = Math.min(this._H, Math.max(y1 + dy, y0 + M));
             this._sel = {x: Math.round(x0), y: Math.round(y0), w: Math.round(x1 - x0), h: Math.round(y1 - y0)};
             this._layoutDim();
-            this._area.queue_repaint();
+            this._area?.queue_repaint();
         } else if (this._cur) {
             const lx = x - this._sel.x, ly = y - this._sel.y;
             this._cur.x2 = lx;
@@ -414,6 +430,9 @@ class Editor {
                     this.close();
                 });
             }
+        } else if (this._resize && this._phase === 'armed') {
+            this._resize = null;
+            this._placeToolbar();
         } else if (this._resize) {
             this._resize = null;
             this._phase = 'crop';
@@ -427,6 +446,7 @@ class Editor {
             const moved = Math.hypot(a.x2 - a.x1, a.y2 - a.y1) >= 2;
             if (moved)
                 this._anns.push(a);
+            this._syncToolbar(); // GIF is unavailable with annotations
             this._area.queue_repaint();
         }
         return Clutter.EVENT_STOP;
@@ -449,6 +469,12 @@ class Editor {
             this.close();
             return Clutter.EVENT_STOP;
         }
+        const enter = sym === Clutter.KEY_Return || sym === Clutter.KEY_KP_Enter;
+        if ((this._phase === 'edit' || this._phase === 'armed') && !this._dragging &&
+            (sym === Clutter.KEY_g || sym === Clutter.KEY_G))
+            this._setMode(this._mode === 'gif' ? 'shot' : 'gif');
+        else if (this._phase === 'armed' && enter)
+            this._startRecording();
         if (this._phase !== 'edit')
             return Clutter.EVENT_STOP;
         if (ctrl && (sym === Clutter.KEY_z || sym === Clutter.KEY_Z)) {
@@ -460,6 +486,58 @@ class Editor {
             this._finish(false);
         }
         return Clutter.EVENT_STOP;
+    }
+
+    // --- GIF mode --------------------------------------------------------
+
+    // The Screenshot | GIF toggle in the toolbar. GIF mode shows the live desktop through the
+    // selection (handles still resize it) and swaps the drawing tools for Record. Annotations
+    // block it: a GIF would silently drop them, blur included.
+    _setMode(mode) {
+        if (mode === this._mode || (this._phase !== 'edit' && this._phase !== 'armed'))
+            return;
+        if (mode === 'gif') {
+            if (!this._canGif || this._anns.length || this._entry) {
+                this._showTip(this._modeBtns.gif, this._gifTip());
+                return;
+            }
+            this._closePalette();
+            this._phase = 'armed';
+            this._shots.forEach(a => a.hide());
+            this._area.hide();
+        } else {
+            this._shots.forEach(a => a.show());
+            this._area.show();
+            const s = this._sel, o = this._origin;
+            if (s.x !== o.x || s.y !== o.y || s.w !== o.w || s.h !== o.h) { // resized while in GIF mode
+                this._phase = 'crop';
+                this._recrop().catch(e => {
+                    logError(e, 'zenshot: resize failed');
+                    this.close();
+                });
+            } else {
+                this._phase = 'edit';
+            }
+        }
+        this._mode = mode;
+        this._syncToolbar();
+        this._placeToolbar(); // its width changes with the mode
+    }
+
+    _gifTip() {
+        if (!this._canGif)
+            return 'GIF needs ffmpeg: sudo apt install ffmpeg';
+        if (this._anns.length || this._entry)
+            return 'Undo the annotations (Ctrl+Z) to record a GIF';
+        return 'Record a GIF (G)';
+    }
+
+    // Close without animation and release the grab first, so the first frames are clean.
+    _startRecording() {
+        const s = this._sel;
+        const rect = {x: Math.round(s.x), y: Math.round(s.y), w: Math.round(s.w), h: Math.round(s.h)};
+        this.close();
+        this._record?.(rect);
     }
 
     // --- edit phase ------------------------------------------------------
@@ -567,14 +645,27 @@ class Editor {
             this._addTip(b, tip);
             return b;
         };
-        const sep = () => bar.add_child(new St.Widget({style: 'background-color: #666; width: 1px; margin: 3px 2px;'}));
+        // Widgets only shown in one mode; the rest (mode toggle, Close) always.
+        this._modeOnly = {shot: [], gif: []};
+        const add = (w, mode) => {
+            bar.add_child(w);
+            if (mode)
+                this._modeOnly[mode].push(w);
+            return w;
+        };
+        const sep = mode => add(new St.Widget({style: 'background-color: #666; width: 1px; margin: 3px 2px;'}), mode);
 
+        this._modeBtns = {
+            shot: add(btn(themeIcon('camera-photo-symbolic'), 'Screenshot (G)', () => this._setMode('shot'))),
+            gif: add(btn('GIF', () => this._gifTip(), () => this._setMode('gif'), TXT_STYLE)),
+        };
+        sep();
         for (const [id, label] of TOOLS) {
             const b = btn(makeIcon(id), label, () => this._setTool(id));
             this._toolBtns[id] = b;
-            bar.add_child(b);
+            add(b, 'shot');
         }
-        sep();
+        sep('shot');
         this._colorBtn = new St.Button({can_focus: false, reactive: true, y_align: Clutter.ActorAlign.CENTER});
         this._colorBtn.connect('clicked', () => this._guard(() => {
             this._hideTip();
@@ -582,25 +673,29 @@ class Editor {
             this._root?.grab_key_focus();
         }));
         this._addTip(this._colorBtn, 'Colour');
-        bar.add_child(this._colorBtn);
-        sep();
-        this._widthBtns = WIDTHS.map(([label], i) => {
-            const b = btn(label, ['Thin', 'Medium', 'Thick'][i], () => {
-                this._width = i;
-                this._syncToolbar();
-            }, TXT_STYLE);
-            bar.add_child(b);
-            return b;
-        });
-        sep();
-        bar.add_child(btn(themeIcon('edit-undo-symbolic'), 'Undo (Ctrl+Z)', () => this._undo()));
-        bar.add_child(btn(themeIcon('document-save-symbolic'), 'Save (Ctrl+S)', () => this._finish(true)));
-        bar.add_child(btn(themeIcon('edit-copy-symbolic'), 'Copy (Enter)', () => this._finish(false),
-            `${BTN_STYLE} background-color: #26a269;`));
-        bar.add_child(btn(themeIcon('window-close-symbolic'), 'Close (Esc)', () => this.close()));
+        add(this._colorBtn, 'shot');
+        sep('shot');
+        this._widthBtns = WIDTHS.map(([label], i) => add(btn(label, ['Thin', 'Medium', 'Thick'][i], () => {
+            this._width = i;
+            this._syncToolbar();
+        }, TXT_STYLE), 'shot'));
+        sep('shot');
+        add(btn(themeIcon('edit-undo-symbolic'), 'Undo (Ctrl+Z)', () => this._undo()), 'shot');
+        add(btn(themeIcon('document-save-symbolic'), 'Save (Ctrl+S)', () => this._finish(true)), 'shot');
+        add(btn(themeIcon('edit-copy-symbolic'), 'Copy (Enter)', () => this._finish(false),
+            `${BTN_STYLE} background-color: #26a269;`), 'shot');
+        const accel = prettyAccel(this._settings?.get_strv('trigger')[0]);
+        add(new St.Label({
+            text: `stop with ■ in the top bar${accel ? ` or ${accel}` : ''} · max ${GIF_LIMIT} s`,
+            y_align: Clutter.ActorAlign.CENTER,
+            style: 'color: #ccc; padding: 0 4px; font-size: 12px;',
+        }), 'gif');
+        this._recordBtn = add(btn('● Record', 'Record (Enter)', () => this._startRecording(),
+            `${TXT_STYLE} background-color: #c01c28;`), 'gif');
+        add(btn(themeIcon('window-close-symbolic'), 'Close (Esc)', () => this.close()));
         this._root.add_child(bar);
-        this._placeToolbar();
         this._syncToolbar();
+        this._placeToolbar();
     }
 
     _placeToolbar() {
@@ -625,9 +720,9 @@ class Editor {
 
     // Puts a popup (palette, tooltip) under the toolbar, or above it when there is no room,
     // centred on the anchor button.
-    _place(actor, anchor) {
-        const [bx, by] = this._toolbar.get_transformed_position();
-        const [, bh] = this._toolbar.get_transformed_size();
+    _place(actor, anchor, bar = this._toolbar) {
+        const [bx, by] = bar.get_transformed_position();
+        const [, bh] = bar.get_transformed_size();
         const [ax, , ] = anchor.get_transformed_position();
         const [aw] = anchor.get_transformed_size();
         const [, pw] = actor.get_preferred_width(-1);
@@ -640,16 +735,16 @@ class Editor {
         actor.set_position(Math.round(x), Math.round(y));
     }
 
-    _addTip(b, text) {
+    _addTip(b, text) { // text: a string, or a function returning one
         b.connect('notify::hover', () => this._guard(() => {
             if (b.hover && !this._palette && this._root)
-                this._showTip(b, text);
+                this._showTip(b, typeof text === 'function' ? text() : text);
             else
                 this._hideTip();
         }));
     }
 
-    _showTip(b, text) {
+    _showTip(b, text, bar) {
         this._hideTip();
         const tip = new St.Label({
             text,
@@ -657,7 +752,7 @@ class Editor {
         });
         this._root.add_child(tip);
         this._tip = tip;
-        this._place(tip, b);
+        this._place(tip, b, bar);
     }
 
     _hideTip() {
@@ -710,6 +805,11 @@ class Editor {
     }
 
     _syncToolbar() {
+        for (const [mode, ws] of Object.entries(this._modeOnly))
+            ws.forEach(w => (w.visible = mode === this._mode));
+        this._modeBtns.shot.style = this._mode === 'shot' ? BTN_ACTIVE : BTN_STYLE;
+        this._modeBtns.gif.style = this._mode === 'gif' ? TXT_ACTIVE
+            : `${TXT_STYLE}${this._canGif && !this._anns.length ? '' : ' color: #777;'}`;
         for (const [id, b] of Object.entries(this._toolBtns))
             b.style = id === this._tool ? BTN_ACTIVE : BTN_STYLE;
         this._colorBtn.style = circleStyle(COLORS[this._color], 'white');
@@ -724,6 +824,7 @@ class Editor {
     _undo() {
         this._anns.pop();
         this._area.queue_repaint();
+        this._syncToolbar();
     }
 
     // --- text tool -------------------------------------------------------
@@ -751,6 +852,7 @@ class Editor {
         const p = this._entryPos;
         if (text.trim()) {
             this._anns.push({type: 'text', rgb: p.rgb, text, size: p.size, x1: p.lx, y1: p.ly, x2: p.lx, y2: p.ly, pts: []});
+            this._syncToolbar();
             this._area.queue_repaint();
         }
         this._closeEntry();
@@ -938,6 +1040,7 @@ class Editor {
         }
         this._entry = null;
         this._toolbar = null;
+        this._shots = null;
         this._palette = null;
         this._swatches = null;
         this._tip = null;
@@ -948,15 +1051,373 @@ class Editor {
     }
 }
 
+// The GIF as a file, like a copy in Files: Chrome/Electron apps (Slack, Discord, ...), Telegram,
+// Firefox and Files paste it as the GIF itself, animation included. Raw image/gif would be better
+// for a few apps, but the clipboard holds one format: GJS cannot implement mutter's async
+// SelectionSource.read vfunc, which a multi-format source needs.
+function copyGif(file) {
+    St.Clipboard.get_default().set_content(St.ClipboardType.CLIPBOARD, 'text/uri-list',
+        new GLib.Bytes(new TextEncoder().encode(`${file.get_uri()}\r\n`)));
+}
+
+function busCall(conn, method, args, type, timeout = -1) {
+    return new Promise((resolve, reject) => conn.call(...SCREENCAST, method, args,
+        new GLib.VariantType(type), Gio.DBusCallFlags.NONE, timeout, null, (c, res) => {
+            try {
+                resolve(c.call_finish(res).deepUnpack());
+            } catch (e) {
+                reject(e);
+            }
+        }));
+}
+
+function removeTree(path) {
+    const dir = Gio.File.new_for_path(path);
+    try {
+        const en = dir.enumerate_children('standard::name', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
+        for (let info; (info = en.next_file(null));)
+            dir.get_child(info.get_name()).delete(null);
+        dir.delete(null);
+    } catch (e) {
+        if (!e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND))
+            logError(e, 'zenshot: cleanup');
+    }
+}
+
+// One GIF recording: GNOME's screencast service records the area to a video in a private temp
+// dir, then ffmpeg turns it into a GIF in ~/Pictures/Screenshots.
+// starting -> recording -> stopping -> encoding -> done, or discarded/failed from any of them.
+// Every async step re-checks the state, so a late reply never touches a discarded recording.
+class Recording {
+    static limit = GIF_LIMIT; // seconds; tests shorten it
+
+    // onEnd(rec) runs once it is finished either way; busy() says whether another capture is on
+    // screen, which must not get our banner in it.
+    constructor(rect, {onEnd, busy}) {
+        this.rect = rect;
+        this.state = 'starting';
+        this._onEnd = onEnd;
+        this._busy = busy;
+        this._dir = GLib.build_filenamev([GLib.get_user_cache_dir(), 'zenshot', `rec-${GLib.uuid_string_random()}`]);
+        GLib.mkdir_with_parents(this._dir, 0o700);
+        // Red frame just outside the area (1 px gap), so it is never in the recording.
+        const {x, y, w, h} = rect, t = 2, g = 1;
+        this._frame = [[x - g - t, y - g - t, w + 2 * (g + t), t], [x - g - t, y + h + g, w + 2 * (g + t), t],
+            [x - g - t, y - g, t, h + 2 * g], [x + w + g, y - g, t, h + 2 * g]].map(([fx, fy, fw, fh]) => {
+            const a = new St.Widget({x: fx, y: fy, width: fw, height: fh, reactive: false,
+                style: 'background-color: #e01b24;'});
+            Main.layoutManager.uiGroup.add_child(a);
+            return a;
+        });
+        // Stop button in the top bar, styled like GNOME's own screencast indicator.
+        const ind = new PanelMenu.Button(0.5, 'Stop GIF recording', true);
+        ind.add_style_class_name('screen-recording-indicator');
+        const box = new St.BoxLayout();
+        this._clock = new St.Label({text: '0:00', y_align: Clutter.ActorAlign.CENTER});
+        box.add_child(this._clock);
+        box.add_child(new St.Icon({icon_name: 'screencast-stop-symbolic'}));
+        ind.add_child(box);
+        const click = new Clutter.ClickGesture();
+        click.set_recognize_on_press(true);
+        click.connect('recognize', () => this.stop());
+        ind.add_action(click);
+        Main.panel.addToStatusArea(`zenshot-recording-${GLib.uuid_string_random()}`, ind, 0, 'right');
+        this._indicator = ind;
+    }
+
+    get active() {
+        return this.state === 'starting' || this.state === 'recording';
+    }
+
+    async start() {
+        try {
+            // A private connection: the service keys recordings by D-Bus sender, and the shell's
+            // own screenshot UI shares the default one.
+            const addr = Gio.dbus_address_get_for_bus_sync(Gio.BusType.SESSION, null);
+            this._conn = await new Promise((resolve, reject) => Gio.DBusConnection.new_for_address(addr,
+                Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
+                null, null, (o, res) => {
+                    try {
+                        resolve(Gio.DBusConnection.new_for_address_finish(res));
+                    } catch (e) {
+                        reject(e);
+                    }
+                }));
+            if (this.state !== 'starting') {
+                this._conn.close(null, null);
+                return;
+            }
+            const {x, y, w, h} = this.rect;
+            this._pending = true;
+            let ok, path;
+            try {
+                [ok, path] = await busCall(this._conn, 'ScreencastArea',
+                    new GLib.Variant('(iiiisa{sv})', [x, y, w, h, GLib.build_filenamev([this._dir, 'rec']).replaceAll('%', '%%'), {
+                        framerate: new GLib.Variant('i', GIF_FPS),
+                        'draw-cursor': new GLib.Variant('b', true),
+                    }]), '(bs)');
+                this._live = ok;
+            } finally {
+                this._pending = false;
+            }
+            if (this.state !== 'starting') {
+                this._closeConn();
+                return;
+            }
+            if (!ok)
+                throw new Error('the screen recorder refused to start');
+            this._video = path;
+            this.state = 'recording';
+            this._watch = Gio.bus_watch_name_on_connection(this._conn, SCREENCAST[0],
+                Gio.BusNameWatcherFlags.NONE, null, () => {
+                    this._live = false; // nothing left to stop
+                    this._fail(new Error('the screen recorder stopped unexpectedly'));
+                });
+            console.log(`zenshot: recording ${w}x${h}`);
+            const t0 = GLib.get_monotonic_time();
+            this._timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 250, () => {
+                const secs = Math.floor((GLib.get_monotonic_time() - t0) / 1e6);
+                if (this._clock)
+                    this._clock.text = `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`;
+                if (secs < Recording.limit)
+                    return GLib.SOURCE_CONTINUE;
+                this._timer = 0;
+                this.stop();
+                return GLib.SOURCE_REMOVE;
+            });
+            if (this._stopWanted)
+                this.stop();
+        } catch (e) {
+            this._fail(e);
+        }
+    }
+
+    // Safe to call in any state; a stop while starting is applied once recording begins.
+    async stop() {
+        if (this.state === 'starting') {
+            this._stopWanted = true;
+            return;
+        }
+        if (this.state !== 'recording')
+            return;
+        this.state = 'stopping';
+        this._clearUi();
+        try {
+            // StopScreencast flushes the file; dropping the connection instead would abort it.
+            this._pending = true;
+            let stopped;
+            try {
+                [stopped] = await busCall(this._conn, 'StopScreencast', null, '(b)', 10000);
+            } finally {
+                this._pending = false;
+                this._live = false;
+            }
+            if (this.state !== 'stopping') {
+                this._closeConn();
+                return;
+            }
+            if (!stopped)
+                throw new Error('the screen recorder did not finish the video');
+            this._closeConn();
+            this.state = 'encoding';
+            const t0 = GLib.get_monotonic_time();
+            const out = await this._encode();
+            if (this.state !== 'encoding')
+                return;
+            this.state = 'done';
+            this.output = out;
+            console.log(`zenshot: gif ${((GLib.get_monotonic_time() - t0) / 1000).toFixed(0)} ms`);
+            this._cleanup();
+            try {
+                copyGif(out);
+            } catch (e) {
+                logError(e, 'zenshot: copy GIF');
+            }
+            this._notifyDone(out);
+        } catch (e) {
+            this._fail(e);
+        }
+    }
+
+    async _ffmpeg(...args) {
+        const proc = Gio.Subprocess.new(['ffmpeg', '-nostdin', '-v', 'error', '-y', ...args],
+            Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_PIPE);
+        this._proc = proc;
+        const [, , err] = await new Promise((resolve, reject) => proc.communicate_utf8_async(null, null, (p, res) => {
+            try {
+                resolve(p.communicate_utf8_finish(res));
+            } catch (e) {
+                reject(e);
+            }
+        }));
+        if (this.state !== 'encoding')
+            throw new Error('discarded');
+        this._proc = null;
+        if (!proc.get_successful())
+            throw new Error(`ffmpeg failed: ${err?.trim() || `exit ${proc.get_exit_status()}`}`);
+    }
+
+    // Two passes, so the palette pass streams instead of buffering every frame.
+    async _encode() {
+        const vf = `fps=${GIF_FPS},scale=w='min(${GIF_MAX},iw)':h='min(${GIF_MAX},ih)':` +
+            'force_original_aspect_ratio=decrease:flags=lanczos';
+        const palette = GLib.build_filenamev([this._dir, 'palette.png']);
+        await this._ffmpeg('-i', this._video, '-vf', `${vf},palettegen=stats_mode=diff`, palette);
+        const dir = GLib.build_filenamev([
+            GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_PICTURES) || GLib.get_home_dir(),
+            'Screenshots',
+        ]);
+        GLib.mkdir_with_parents(dir, 0o755);
+        const name = `Recording From ${GLib.DateTime.new_now_local().format('%Y-%m-%d %H-%M-%S')}`;
+        // unique per recording: two encodes can finish in the same second
+        const part = Gio.File.new_for_path(GLib.build_filenamev([dir, `.${name}.${GLib.uuid_string_random()}.part`]));
+        this._part = part;
+        await this._ffmpeg('-i', this._video, '-i', palette, '-lavfi',
+            `${vf}[v];[v][1:v]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle`,
+            '-loop', '0', '-f', 'gif', part.get_path());
+        if (part.query_info('standard::size', Gio.FileQueryInfoFlags.NONE, null).get_size() === 0)
+            throw new Error('ffmpeg wrote an empty GIF');
+        for (let i = 1; ; i++) { // same directory: an atomic rename that never overwrites
+            const out = Gio.File.new_for_path(GLib.build_filenamev([dir, i === 1 ? `${name}.gif` : `${name} (${i}).gif`]));
+            try {
+                part.move(out, Gio.FileCopyFlags.NONE, null, null);
+                this._part = null;
+                return out;
+            } catch (e) {
+                if (!e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.EXISTS))
+                    throw e;
+            }
+        }
+    }
+
+    // Lock screen, disable, or a new session: throw the recording away.
+    discard() {
+        if (this.state === 'done' || this.state === 'failed' || this.state === 'discarded')
+            return;
+        this.state = 'discarded';
+        this._cleanup();
+    }
+
+    _fail(e) {
+        if (this.state === 'done' || this.state === 'failed' || this.state === 'discarded') {
+            this._closeConn(); // a late error after a discard
+            return;
+        }
+        this.state = 'failed';
+        logError(e, 'zenshot: recording failed');
+        this._cleanup();
+        Main.notifyError('GIF recording failed', e.message);
+    }
+
+    _clearUi() {
+        if (this._timer)
+            GLib.source_remove(this._timer);
+        this._timer = 0;
+        this._frame?.forEach(a => a.destroy());
+        this._frame = null;
+        this._indicator?.destroy();
+        this._indicator = null;
+        this._clock = null;
+    }
+
+    // Never just drop the connection while the service records for us: it then broadcasts an
+    // Error that makes the shell's own screenshot UI announce a failed screencast.
+    async _closeConn() {
+        const conn = this._conn;
+        if (conn && this._pending) // the pending call's reply calls this again
+            return;
+        this._conn = null;
+        if (this._watch)
+            Gio.bus_unwatch_name(this._watch);
+        this._watch = 0;
+        if (conn && this._live) {
+            this._live = false;
+            try {
+                await busCall(conn, 'StopScreencast', null, '(b)', 10000);
+            } catch (e) {
+                logError(e, 'zenshot: stop recorder');
+            }
+        }
+        conn?.close(null, null);
+        this._removeFiles();
+    }
+
+    // Once nothing writes to the temp dir any more: the recorder is closed and ffmpeg has exited.
+    _removeFiles() {
+        if (!this._ended || this._conn || this._proc)
+            return;
+        for (const f of [this._part, this._video && Gio.File.new_for_path(this._video)]) {
+            try {
+                f?.delete(null);
+            } catch (e) {}
+        }
+        this._part = null;
+        this._video = null;
+        removeTree(this._dir);
+    }
+
+    _cleanup() {
+        this._ended = true;
+        this._clearUi();
+        const proc = this._proc;
+        if (proc) {
+            proc.force_exit();
+            proc.wait_async(null, () => {
+                this._proc = null;
+                this._removeFiles();
+            });
+        }
+        this._closeConn(); // removes the files unless ffmpeg is still exiting
+        this._onEnd?.(this);
+    }
+
+    _notifyDone(file) {
+        const source = MessageTray.getSystemSource();
+        const n = new MessageTray.Notification({source, title: 'GIF saved and copied', body: file.get_path(), isTransient: true});
+        if (this._busy?.()) // it would show up in the capture; the message list still gets it
+            n.urgency = MessageTray.Urgency.LOW;
+        n.addAction('Show in Files', () => {
+            Gio.DBus.session.call('org.freedesktop.FileManager1', '/org/freedesktop/FileManager1',
+                'org.freedesktop.FileManager1', 'ShowItems', new GLib.Variant('(ass)', [[file.get_uri()], '']),
+                null, Gio.DBusCallFlags.NONE, -1, null, null);
+        });
+        n.connect('activated', () => {
+            try {
+                Gio.app_info_launch_default_for_uri(file.get_uri(), global.create_app_launch_context(0, -1));
+            } catch (e) {
+                logError(e, 'zenshot: open GIF');
+            }
+        });
+        source.addNotification(n);
+    }
+}
+
 // Called on the freshly imported copy of this file, see enable().
 export function start(ext) {
-    const editor = new Editor();
     const settings = ext.getSettings();
-    Main.wm.addKeybinding('trigger', settings, Meta.KeyBindingFlags.NONE,
-        Shell.ActionMode.NORMAL, () => editor.start());
+    const recordings = new Set();
+    const editor = new Editor(settings, rect => {
+        const rec = new Recording(rect, {
+            onEnd: r => recordings.delete(r),
+            busy: () => editor.active || [...recordings].some(r => r.active),
+        });
+        recordings.add(rec);
+        rec.start();
+    });
+    // The shortcut stops an active recording, otherwise opens the editor.
+    // IGNORE_AUTOREPEAT: holding the shortcut to stop must not reopen the selector.
+    Main.wm.addKeybinding('trigger', settings, Meta.KeyBindingFlags.IGNORE_AUTOREPEAT,
+        Shell.ActionMode.NORMAL, () => {
+            const rec = [...recordings].find(r => r.active);
+            if (rec)
+                rec.stop();
+            else
+                editor.start();
+        });
     return () => {
         Main.wm.removeKeybinding('trigger');
         editor.close();
+        recordings.forEach(r => r.discard()); // also runs on lock: no session-modes in metadata.json
     };
 }
 
