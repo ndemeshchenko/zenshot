@@ -1,4 +1,4 @@
-function testHook(ed) {
+function testHook(ed, recordings) {
     if (globalThis.zenshotTested) // the reload test below re-runs start()
         return;
     globalThis.zenshotTested = true;
@@ -22,6 +22,28 @@ function testHook(ed) {
                 await sleep(80);
             };
             const centre = b => { const [x, y] = b.get_transformed_position(); const [w, h] = b.get_transformed_size(); return [x + w / 2, y + h / 2]; };
+            const shortcut = async () => { // Super+Shift+A, the default trigger
+                for (const k of [Clutter.KEY_Super_L, Clutter.KEY_Shift_L, Clutter.KEY_a]) kbd.notify_keyval(now(), k, Clutter.KeyState.PRESSED);
+                await sleep(30);
+                for (const k of [Clutter.KEY_a, Clutter.KEY_Shift_L, Clutter.KEY_Super_L]) kbd.notify_keyval(now(), k, Clutter.KeyState.RELEASED);
+                await sleep(100);
+            };
+            const waitRec = async rec => { for (let t = 0; t < 30000 && !['done', 'failed', 'discarded'].includes(rec.state); t += 200) await sleep(200); return rec.state; };
+            const gifSize = path => { const b = GLib.file_get_contents(path)[1]; return [String.fromCharCode(...b.slice(0, 6)), b[6] | b[7] << 8, b[8] | b[9] << 8]; };
+            const redEdge = async path => { // reddish pixels on the border of the first frame
+                const {default: GdkPixbuf} = await import('gi://GdkPixbuf');
+                const pb = GdkPixbuf.Pixbuf.new_from_file(path), px = pb.get_pixels(), rs = pb.get_rowstride(), n = pb.get_n_channels(), w = pb.get_width(), h = pb.get_height();
+                let red = 0; const at = (x, y) => { const i = y * rs + x * n; if (px[i] > 180 && px[i + 1] < 80 && px[i + 2] < 80) red++; };
+                for (let x = 0; x < w; x++) { at(x, 0); at(x, h - 1); }
+                for (let y = 0; y < h; y++) { at(0, y); at(w - 1, y); }
+                return red;
+            };
+            const gifRec = async sel => { await ed.start(); await sleep(300); ed._sel = sel; await ed._enterEdit(); ed._setMode('gif'); ed._startRecording(); return [...recordings].at(-1); };
+            const probe = path => new Promise(r => { // [frames, seconds]
+                const p = Gio.Subprocess.new(['ffprobe', '-v', 'error', '-count_frames', '-select_streams', 'v:0', '-show_entries', 'stream=nb_read_frames:format=duration', '-of', 'default=nw=1:nk=1', path], Gio.SubprocessFlags.STDOUT_PIPE);
+                p.communicate_utf8_async(null, null, (o, res) => { const [, out] = o.communicate_utf8_finish(res); const [f, d] = out.trim().split('\n'); r([+f, Math.round(+d)]); });
+            });
+            const frames = () => Main.layoutManager.uiGroup.get_children().filter(a => a.style === 'background-color: #e01b24;').length;
             const T = (n, v) => console.log('T: ' + n + ' = ' + JSON.stringify(v));
             const run = (...argv) => new Promise(r => Gio.Subprocess.new(argv, Gio.SubprocessFlags.NONE).wait_check_async(null, (p, res) => r(p.wait_check_finish(res))));
             try {
@@ -142,6 +164,83 @@ function testHook(ed) {
                 await drag(200, 300, 100, 300); await sleep(400);
                 T('resize edge', [ed._sel, ed._anns.map(a => [a.x1, a.y1, a.x2, a.y2])]);
                 await key(Clutter.KEY_Escape); await sleep(200);
+                // GIF mode: toolbar toggle, G, resize, record, stop with the shortcut
+                await move(1, 1); await ed.start(); await sleep(300);
+                await drag(300, 200, 700, 500); await sleep(400);
+                T('gif: screenshot mode first', [ed._phase, ed._mode, ed._recordBtn.visible, ed._toolBtns.pen.visible]);
+                const [gx, gy] = centre(ed._modeBtns.gif); await move(gx, gy); await move(gx, gy); await down(); await up(); await sleep(200);
+                if (ui) await shot(ui + '-gif.png');
+                T('gif: toolbar toggle', [ed._phase, ed._mode, ed._shots.every(a => !a.visible), ed._area.visible, ed._recordBtn.visible, ed._toolBtns.pen.visible, ed._handles[0].visible, ed._anns.length]);
+                await key(Clutter.KEY_g); const back = [ed._phase, ed._mode, ed._shots.every(a => a.visible)]; await key(Clutter.KEY_g);
+                T('gif: G toggles', [back, ed._phase, ed._mode]);
+                await drag(700, 500, 800, 550); await sleep(300);
+                T('gif: resize while armed', [ed._phase, ed._sel]);
+                await key(Clutter.KEY_Return); await sleep(100);
+                const rec = [...recordings][0];
+                T('gif: enter closes overlay and records', [ed.active, Main.modalCount, rec?.rect, frames()]);
+                await sleep(2500);
+                T('gif: recording', rec.state);
+                await shortcut();
+                T('gif: shortcut stops', [rec.state !== 'recording', ed.active]);
+                T('gif: finished', await waitRec(rec));
+                const out1 = rec.output?.get_path();
+                T('gif: file', out1 && gifSize(out1));
+                // read it the way Wayland clients do, through mutter's selection (St.Clipboard.get_content
+                // returns a bogus GBytes for text/* types)
+                const clip = mime => new Promise(r => { const o = Gio.MemoryOutputStream.new_resizable(); global.display.get_selection().transfer_async(Meta.SelectionType.SELECTION_CLIPBOARD, mime, -1, o, null, (sel, res) => { sel.transfer_finish(res); o.close(null); r(new TextDecoder().decode(o.steal_as_bytes().get_data())); }); });
+                T('gif: copied to clipboard', [St.Clipboard.get_default().get_mimetypes(St.ClipboardType.CLIPBOARD), await clip('text/uri-list') === Gio.File.new_for_path(out1).get_uri() + '\r\n']);
+                T('gif: no red frame in the gif', out1 && await redEdge(out1));
+                T('gif: cleaned up', [GLib.file_test(rec._dir, GLib.FileTest.EXISTS), GLib.file_test(out1 + '.part', GLib.FileTest.EXISTS), frames(), recordings.size]);
+                const rec2 = await gifRec({x: 300, y: 200, w: 200, h: 150}); await sleep(1500);
+                const st2 = rec2.state; rec2.discard(); await sleep(1500);
+                T('gif: discard', [st2, rec2.state, rec2.output ?? null, GLib.file_test(rec2._dir, GLib.FileTest.EXISTS), frames(), recordings.size]);
+                const rec3 = await gifRec({x: 300, y: 200, w: 200, h: 150}); rec3.stop();
+                T('gif: stop while starting is applied', [await waitRec(rec3), !!rec3.output]);
+                // annotations block GIF mode; back to screenshot after a resize re-crops
+                await move(1, 1); await ed.start(); await sleep(300); await drag(300, 200, 700, 500); await sleep(400);
+                await drag(350, 250, 450, 300); await key(Clutter.KEY_g);
+                T('gif: blocked by annotations', [ed._anns.length, ed._phase, ed._mode, ed._tip?.text]);
+                await key(Clutter.KEY_z, true); await key(Clutter.KEY_g);
+                T('gif: allowed after undo', [ed._phase, ed._mode]);
+                await drag(700, 500, 750, 520); await sleep(300); await key(Clutter.KEY_g); await sleep(400);
+                T('gif: back to screenshot re-crops', [ed._phase, ed._mode, ed._base.getWidth(), ed._base.getHeight(), ed._shots.every(a => a.visible), ed._area.visible]);
+                await key(Clutter.KEY_Escape); await sleep(200);
+                const rec6 = await gifRec({x: 300, y: 200, w: 200, h: 150}); rec6.discard(); await sleep(3000);
+                T('gif: discard while starting', [rec6.state, GLib.file_test(rec6._dir, GLib.FileTest.EXISTS), recordings.size]);
+                const rec8 = await gifRec({x: 300, y: 200, w: 200, h: 150});
+                for (let i = 0; i < 200 && !rec8._pending; i++) await sleep(5);
+                const pend8 = rec8._pending; rec8.discard(); for (let i = 0; i < 100 && (rec8._conn || GLib.file_test(rec8._dir, GLib.FileTest.EXISTS)); i++) await sleep(100);
+                T('gif: discard while the recorder starts', [pend8, rec8.state, rec8._live, rec8._conn, GLib.file_test(rec8._dir, GLib.FileTest.EXISTS)]);
+                // two recordings finishing in the same second keep both GIFs
+                const ra = await gifRec({x: 100, y: 100, w: 200, h: 150}), rb = await gifRec({x: 400, y: 100, w: 200, h: 150});
+                await sleep(1500); ra.stop(); rb.stop();
+                const [sa, sb] = [await waitRec(ra), await waitRec(rb)];
+                T('gif: same-second recordings', [sa, sb, ra.output?.get_path() !== rb.output?.get_path(), !!ra.output?.query_exists(null), !!rb.output?.query_exists(null)]);
+                // the recorder service dies mid-recording
+                const rk = await gifRec({x: 300, y: 200, w: 200, h: 150}); await sleep(1500);
+                const [pid] = Gio.DBus.session.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus', 'GetConnectionUnixProcessID', new GLib.Variant('(s)', ['org.gnome.Shell.Screencast']), null, Gio.DBusCallFlags.NONE, -1, null).deepUnpack();
+                GLib.spawn_command_line_async(`kill -9 ${pid}`); await sleep(1500);
+                T('gif: recorder crash', [rk.state, frames(), GLib.file_test(rk._dir, GLib.FileTest.EXISTS), recordings.size]);
+                // bigger than the 960 px cap, with motion: a window slides across, then 2 s of stillness
+                wb.move_frame(true, 150, 150); await sleep(300);
+                const rec7 = await gifRec({x: 100, y: 100, w: 1200, h: 600}); await sleep(500);
+                const t7 = GLib.get_monotonic_time();
+                for (let i = 0; i < 20; i++) { wb.move_frame(true, 150 + i * 30, 150); await sleep(100); }
+                await sleep(2000); rec7.stop();
+                const wall7 = Math.round((GLib.get_monotonic_time() - t7) / 1e6);
+                T('gif: large', [await waitRec(rec7), rec7.output && gifSize(rec7.output.get_path()).slice(1)]);
+                const [n7, d7] = rec7.output ? await probe(rec7.output.get_path()) : [0, 0];
+                T('gif: animated, keeps the still tail', [n7 > 10, d7 >= wall7, n7, d7, wall7]);
+                // the top-bar stop button
+                const ri = await gifRec({x: 300, y: 300, w: 200, h: 150}); await sleep(2500);
+                const ind = Object.entries(Main.panel.statusArea).find(([k]) => k.startsWith('zenshot-recording-'))?.[1];
+                const clock = ind?.get_first_child()?.get_first_child()?.text;
+                const [ix, iy] = centre(ind); await move(ix, iy); await move(ix, iy); await down(); await up();
+                T('gif: top-bar stop button', [clock, ri.state !== 'recording', await waitRec(ri), Object.keys(Main.panel.statusArea).some(k => k.startsWith('zenshot-recording-'))]);
+                Recording.limit = 2;
+                const rec4 = await gifRec({x: 300, y: 200, w: 200, h: 150});
+                T('gif: time limit stops it', await waitRec(rec4));
+                Recording.limit = GIF_LIMIT;
                 // mixed scales: Meta-0 at 1, Meta-1 (1920x1080) at 2, in both layout modes
                 const views = () => [Main.layoutManager.monitors.map(m => [m.x, m.y, m.width, m.height, m.geometry_scale]), global.stage.peek_stage_views().map(v => v.get_scale())];
                 const layout = async mode => { await run('/usr/bin/python3', '/usr/bin/gdctl', 'set', '-l', mode, '-L', '-M', 'Meta-0', '-p', '-L', '-M', 'Meta-1', '-s', '2', '--right-of', 'Meta-0'); await sleep(1000); T('views ' + mode, views()); };
@@ -152,6 +251,9 @@ function testHook(ed) {
                 T('crop scale 2, logical', await crop(1700, 50, 200, 200));
                 T('crop across monitors, logical', await crop(1500, 100, 200, 100));
                 T('crop scale 1, logical', await crop(200, 150, 600, 300));
+                const s2 = Main.layoutManager.monitors.find(m => m.geometry_scale === 2);
+                const rec5 = await gifRec({x: s2.x + 100, y: s2.y + 100, w: 300, h: 200}); await sleep(2000); rec5.stop();
+                T('gif: scale 2', [await waitRec(rec5), rec5.output && gifSize(rec5.output.get_path()).slice(1), rec5.output && await redEdge(rec5.output.get_path())]);
                 console.log('zenshot-test: DONE');
             } catch (e) {
                 logError(e, 'zenshot-test failed');
@@ -171,6 +273,9 @@ function testHook(ed) {
             } catch (e) {
                 logError(e, 'zenshot-test reload failed');
             }
+            await sleep(500);
+            console.log('zenshot-test: QUIT'); // shutdown noise after this line is not ours
+            global.context.terminate();
         })();
         return GLib.SOURCE_REMOVE;
     });
